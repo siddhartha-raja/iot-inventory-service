@@ -1,0 +1,172 @@
+name: iot-resilience-engine-lab
+
+services:
+  resilience-postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_DB: resilience
+      POSTGRES_USER: resilience
+      POSTGRES_PASSWORD: resilience_pw
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - resilience-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resilience -d resilience"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  resilience-redis:
+    image: redis:7.4-alpine
+    command:
+      ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - resilience-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  order-service:
+    build:
+      context: .
+      dockerfile: order/Dockerfile
+    environment:
+      INVENTORY_URL: http://inventory-service:8092
+      ACTIVATION_URL: http://activation-service:8093
+      HEALTH_SCORE_INTERVAL_SECONDS: "20"
+      HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      CIRCUIT_FAIL_MAX: "3"
+      CIRCUIT_RESET_SECONDS: "8"
+    ports:
+      - "127.0.0.1:8091:8091"
+
+  inventory-service:
+    build:
+      context: .
+      dockerfile: inventory/Dockerfile
+    environment:
+      ORDER_URL: http://order-service:8091
+      HEALTH_SCORE_INTERVAL_SECONDS: "20"
+      HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      CIRCUIT_FAIL_MAX: "3"
+      CIRCUIT_RESET_SECONDS: "8"
+    ports:
+      - "127.0.0.1:8092:8092"
+
+  activation-service:
+    build:
+      context: .
+      dockerfile: activation/Dockerfile
+    environment:
+      INVENTORY_URL: http://inventory-service:8092
+      ORDER_URL: http://order-service:8091
+      HEALTH_SCORE_INTERVAL_SECONDS: "20"
+      HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      CIRCUIT_FAIL_MAX: "3"
+      CIRCUIT_RESET_SECONDS: "8"
+    ports:
+      - "127.0.0.1:8093:8093"
+
+  resilience-engine:
+    build:
+      context: .
+      dockerfile: engine/Dockerfile
+    depends_on:
+      resilience-postgres: {condition: service_healthy}
+      resilience-redis: {condition: service_healthy}
+      order-service: {condition: service_started}
+      inventory-service: {condition: service_started}
+      activation-service: {condition: service_started}
+    environment:
+      ORDER_URL: http://order-service:8091
+      ACTIVATION_URL: http://activation-service:8093
+      ORDER_HEALTH_URL: http://order-service:8091
+      INVENTORY_HEALTH_URL: http://inventory-service:8092
+      ACTIVATION_HEALTH_URL: http://activation-service:8093
+      PSMS_URL: http://priority-order-scheduler:8095
+      DATABASE_URL: postgresql://resilience:resilience_pw@resilience-postgres:5432/resilience
+      REDIS_URL: redis://resilience-redis:6379/0
+      MAX_TPS: "30"
+      TRIAL_TPS: "3"
+      PRIORITY_TPS: "15"
+      PRIORITY_QUEUE_CAPACITY: "1000"
+      QUEUE_CAPACITY: "10000"
+      WORKER_CONCURRENCY: "8"
+      WORKER_LEASE_SECONDS: "30"
+      RECLAIM_IDLE_SECONDS: "45"
+      HALF_OPEN_SUCCESS_THRESHOLD: "3"
+      HALF_OPEN_CONCURRENCY: "1"
+      # 10 healthy, 5 degraded, and 3 critical samples; a full loop is six minutes.
+      HEALTH_SCORE_INTERVAL_SECONDS: "20"
+      HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+    ports:
+      - "127.0.0.1:8094:8094"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8094/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  priority-order-scheduler:
+    build:
+      context: .
+      dockerfile: psms/Dockerfile
+    depends_on:
+      resilience-postgres: {condition: service_healthy}
+      resilience-engine: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql://resilience:resilience_pw@resilience-postgres:5432/resilience
+      BPM_TRIGGER_URL: http://resilience-engine:8094/submit
+      PSMS_QUEUE_CAPACITY: "10000"
+      PSMS_WORKERS: "2"
+      PRIORITY_CUSTOMER_ALLOWLIST: "alarm-tech,nokia,ericsson,att,ntt,tektom"
+      PRIORITY_CUSTOMER_BLOCKLIST: "blocked-demo,fraud-hold,suspended-test"
+    ports:
+      - "127.0.0.1:8095:8095"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8095/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  resilience-load-generator:
+    build:
+      context: .
+      dockerfile: engine/Dockerfile
+    depends_on:
+      resilience-engine: {condition: service_healthy}
+      priority-order-scheduler: {condition: service_healthy}
+    environment:
+      ENGINE_URL: http://resilience-engine:8094
+      PSMS_URL: http://priority-order-scheduler:8095
+      TARGET_TPS: "33"
+      REPORT_INTERVAL_SECONDS: "5"
+      QUEUE_PAUSE_DEPTH: "1000"
+      QUEUE_RESUME_DEPTH: "250"
+    command: ["python", "traffic_generator.py"]
+    restart: unless-stopped
+
+volumes:
+  resilience-pgdata:
+  resilience-redisdata:
