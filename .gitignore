@@ -1,4 +1,9 @@
-target/
-.idea/
-*.iml
-.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.codegraph/
+*.py[cod]
+.env
