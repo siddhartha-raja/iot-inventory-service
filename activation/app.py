@@ -6,7 +6,6 @@ import time
 from threading import Lock
 
 import httpx
-import pybreaker
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
@@ -15,6 +14,8 @@ from common.resilience import (
     RollingMetrics,
     ServiceHealthCircuit,
     StateListener,
+    ConcurrentCircuitBreaker,
+    ConcurrentCircuitBreakerOpen,
 )
 from common.priority import valid_priority_token
 
@@ -31,17 +32,17 @@ downstream_client = httpx.Client(
     limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
 )
 
-inventory_breaker = pybreaker.CircuitBreaker(
+inventory_breaker = ConcurrentCircuitBreaker(
     name="activation-to-inventory",
     fail_max=int(os.getenv("CIRCUIT_FAIL_MAX", "3")),
     reset_timeout=float(os.getenv("CIRCUIT_RESET_SECONDS", "8")),
-    listeners=[listener],
+    listener=listener,
 )
-order_breaker = pybreaker.CircuitBreaker(
+order_breaker = ConcurrentCircuitBreaker(
     name="activation-to-order",
     fail_max=int(os.getenv("CIRCUIT_FAIL_MAX", "3")),
     reset_timeout=float(os.getenv("CIRCUIT_RESET_SECONDS", "8")),
-    listeners=[listener],
+    listener=listener,
 )
 
 stuck: dict[str, dict] = {}
@@ -161,23 +162,36 @@ async def activate(
     request: ActivationRequest,
     x_internal_priority_token: str | None = Header(default=None),
 ):
+    with lock:
+        existing = completed.get(request.order_id)
+        if existing:
+            if existing["iccid"] != request.iccid:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Order is already activated for a different ICCID",
+                )
+            return dict(existing)
+
     started = time.monotonic()
     priority_lane = valid_priority_token(x_internal_priority_token)
     admission = service_health.try_admit(priority_lane)
     if admission is None:
         with lock:
-            stuck[request.order_id] = {
-                "order_id": request.order_id,
-                "iccid": request.iccid,
-                "status": "PENDING",
-                "reason": "Activation service circuit is open",
-            }
+            existing = completed.get(request.order_id)
+            if not existing:
+                stuck[request.order_id] = {
+                    "order_id": request.order_id,
+                    "iccid": request.iccid,
+                    "status": "PENDING",
+                    "reason": "Activation service circuit is open",
+                }
+        if existing:
+            return dict(existing)
         metrics.record(False, 0.0)
         raise HTTPException(status_code=503, detail="Activation service circuit is open")
     try:
         await profile.apply()
-        await asyncio.to_thread(
-            inventory_breaker.call,
+        await inventory_breaker.call(
             post_checked,
             f"{INVENTORY_URL}/commit",
             {"order_id": request.order_id, "iccid": request.iccid},
@@ -188,8 +202,7 @@ async def activate(
                 else None
             ),
         )
-        await asyncio.to_thread(
-            order_breaker.call,
+        await order_breaker.call(
             post_checked,
             f"{ORDER_URL}/orders/{request.order_id}/complete",
             {"status": "COMPLETED"},
@@ -212,32 +225,40 @@ async def activate(
         metrics.record(True, elapsed_ms)
         service_health.record_result(admission, True)
         return result
-    except pybreaker.CircuitBreakerError as exc:
+    except ConcurrentCircuitBreakerOpen as exc:
         with lock:
-            stuck[request.order_id] = {
-                "order_id": request.order_id,
-                "iccid": request.iccid,
-                "status": "PENDING",
-                "reason": f"Circuit open: {exc}",
-            }
+            existing = completed.get(request.order_id)
+            if not existing:
+                stuck[request.order_id] = {
+                    "order_id": request.order_id,
+                    "iccid": request.iccid,
+                    "status": "PENDING",
+                    "reason": f"Circuit open: {exc}",
+                }
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(False, elapsed_ms)
         service_health.record_result(admission, False)
+        if existing:
+            return dict(existing)
         raise HTTPException(status_code=503, detail=f"Circuit open: {exc}")
     except asyncio.CancelledError:
         service_health.cancel(admission)
         raise
     except Exception as exc:
         with lock:
-            stuck[request.order_id] = {
-                "order_id": request.order_id,
-                "iccid": request.iccid,
-                "status": "PENDING",
-                "reason": str(exc),
-            }
+            existing = completed.get(request.order_id)
+            if not existing:
+                stuck[request.order_id] = {
+                    "order_id": request.order_id,
+                    "iccid": request.iccid,
+                    "status": "PENDING",
+                    "reason": str(exc),
+                }
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(False, elapsed_ms)
         service_health.record_result(admission, False)
+        if existing:
+            return dict(existing)
         raise HTTPException(status_code=503, detail=str(exc))
 
 
@@ -273,14 +294,12 @@ async def replay_stuck():
     for item in pending:
         try:
             await profile.apply()
-            await asyncio.to_thread(
-                inventory_breaker.call,
+            await inventory_breaker.call(
                 post_checked,
                 f"{INVENTORY_URL}/commit",
                 {"order_id": item["order_id"], "iccid": item["iccid"]},
             )
-            await asyncio.to_thread(
-                order_breaker.call,
+            await order_breaker.call(
                 post_checked,
                 f"{ORDER_URL}/orders/{item['order_id']}/complete",
                 {"status": "COMPLETED"},

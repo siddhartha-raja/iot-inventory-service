@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 import uuid
 from collections import Counter
@@ -127,7 +128,11 @@ async def wait_for_reflow(
     state: dict[str, Any] = {}
     while time.monotonic() < deadline:
         state = await get_status(client, engine_url)
-        if state["queue"]["completed"] >= expected_completed and state["queue"]["pending"] == 0:
+        if (
+            state["queue"]["completed"] >= expected_completed
+            and state["queue"]["pending"] == 0
+            and state["queue"]["processing"] == 0
+        ):
             return {"drained": True, "elapsed_seconds": timeout - (deadline - time.monotonic()), **state}
         await asyncio.sleep(0.25)
     return {"drained": False, **state}
@@ -136,7 +141,13 @@ async def wait_for_reflow(
 async def main(args: argparse.Namespace) -> None:
     engine_url = args.engine_url.rstrip("/")
     limits = httpx.Limits(max_connections=max(100, int(args.target_tps) * 4))
-    async with httpx.AsyncClient(limits=limits) as client:
+    api_token = os.getenv("RESILIENCE_API_TOKEN")
+    headers = (
+        {"Authorization": f"Bearer {api_token}"}
+        if api_token
+        else {}
+    )
+    async with httpx.AsyncClient(limits=limits, headers=headers) as client:
         reset = await client.post(f"{engine_url}/control/reset", timeout=10.0)
         reset.raise_for_status()
         started_at = datetime.now(timezone.utc).isoformat()
@@ -175,8 +186,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--engine-url", default="http://localhost:8094")
     parser.add_argument("--target-tps", type=float, default=33.0)
-    parser.add_argument("--duration", type=float, default=60.0)
-    parser.add_argument("--drain-timeout", type=float, default=75.0)
+    parser.add_argument("--duration", type=float, default=390.0)
+    parser.add_argument("--drain-timeout", type=float, default=180.0)
     return parser.parse_args()
 
 

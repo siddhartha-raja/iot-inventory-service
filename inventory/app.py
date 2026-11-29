@@ -6,7 +6,6 @@ import time
 from threading import Lock
 
 import httpx
-import pybreaker
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
@@ -15,6 +14,8 @@ from common.resilience import (
     RollingMetrics,
     ServiceHealthCircuit,
     StateListener,
+    ConcurrentCircuitBreaker,
+    ConcurrentCircuitBreakerOpen,
 )
 from common.priority import valid_priority_token
 
@@ -30,11 +31,11 @@ downstream_client = httpx.Client(
     limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
 )
 
-order_breaker = pybreaker.CircuitBreaker(
+order_breaker = ConcurrentCircuitBreaker(
     name="inventory-to-order",
     fail_max=int(os.getenv("CIRCUIT_FAIL_MAX", "3")),
     reset_timeout=float(os.getenv("CIRCUIT_RESET_SECONDS", "8")),
-    listeners=[listener],
+    listener=listener,
 )
 
 reservations: dict[str, dict] = {}
@@ -147,7 +148,12 @@ async def reserve(
         with reservations_lock:
             existing = reservations.get(request.order_id)
             if existing:
-                result = existing
+                if existing["iccid"] != request.iccid:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Order is already reserved for a different ICCID",
+                    )
+                result = dict(existing)
             else:
                 result = {
                     "order_id": request.order_id,
@@ -156,8 +162,7 @@ async def reserve(
                 }
                 reservations[request.order_id] = result
 
-        await asyncio.to_thread(
-            order_breaker.call,
+        await order_breaker.call(
             post_checked,
             f"{ORDER_URL}/orders/{request.order_id}/reserve-confirmed",
             {"status": "RESERVED"},
@@ -172,11 +177,14 @@ async def reserve(
         metrics.record(True, elapsed_ms)
         service_health.record_result(admission, True)
         return result
-    except pybreaker.CircuitBreakerError as exc:
+    except ConcurrentCircuitBreakerOpen as exc:
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(False, elapsed_ms)
         service_health.record_result(admission, False)
         raise HTTPException(status_code=503, detail=f"Circuit open: {exc}")
+    except HTTPException:
+        service_health.cancel(admission)
+        raise
     except asyncio.CancelledError:
         service_health.cancel(admission)
         raise
@@ -200,16 +208,29 @@ async def commit(
     try:
         await profile.apply()
         with reservations_lock:
-            reservation = reservations.setdefault(
-                request.order_id,
-                {"order_id": request.order_id, "iccid": request.iccid, "state": "RESERVED"},
-            )
-            reservation["state"] = "COMMITTED"
+            reservation = reservations.get(request.order_id)
+            if reservation and reservation["iccid"] != request.iccid:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Order is already reserved for a different ICCID",
+                )
+            if reservation is None:
+                reservation = {
+                    "order_id": request.order_id,
+                    "iccid": request.iccid,
+                    "state": "COMMITTED",
+                }
+                reservations[request.order_id] = reservation
+            elif reservation["state"] != "COMMITTED":
+                reservation["state"] = "COMMITTED"
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(True, elapsed_ms)
         service_health.record_result(admission, True)
         return {"order_id": request.order_id, "state": "COMMITTED"}
     except asyncio.CancelledError:
+        service_health.cancel(admission)
+        raise
+    except HTTPException:
         service_health.cancel(admission)
         raise
     except Exception as exc:

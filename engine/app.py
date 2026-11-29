@@ -9,10 +9,17 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
+from common.auth import (
+    Principal,
+    authenticate_principal,
+    authorize_customer,
+    require_operator,
+)
 from common.resilience import ScoreDrivenCircuit
 from common.priority import PriorityPolicy
 from engine.storage import PostgresOrderStore, RedisWorkQueue
@@ -46,9 +53,7 @@ WORKER_CONCURRENCY = int(os.getenv("WORKER_CONCURRENCY", "8"))
 LEASE_SECONDS = float(os.getenv("WORKER_LEASE_SECONDS", "30"))
 SCORE_INTERVAL_SECONDS = float(os.getenv("HEALTH_SCORE_INTERVAL_SECONDS", "20"))
 PSMS_URL = os.getenv("PSMS_URL", "http://localhost:8095").rstrip("/")
-PRIORITY_BYPASS_TOKEN = os.getenv(
-    "PRIORITY_BYPASS_TOKEN", "resilience-lab-internal"
-)
+PRIORITY_BYPASS_TOKEN = os.getenv("PRIORITY_BYPASS_TOKEN")
 RETRY_BASE_SECONDS = float(os.getenv("RETRY_BASE_SECONDS", "1"))
 RETRY_MAX_SECONDS = float(os.getenv("RETRY_MAX_SECONDS", "30"))
 SCORE_SEQUENCE = [
@@ -85,6 +90,8 @@ circuit = ScoreDrivenCircuit(
 worker_tasks: list[asyncio.Task] = []
 service_tasks: list[asyncio.Task] = []
 reset_lock = asyncio.Lock()
+reset_condition = asyncio.Condition()
+active_operations = 0
 counters: Counter[str] = Counter()
 last_worker_errors: Counter[str] = Counter()
 service_health: dict[str, dict[str, Any]] = {}
@@ -102,7 +109,10 @@ class SubmitRequest(BaseModel):
 
 
 def retry_delay(attempt: int) -> float:
-    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
+    exponent = max(0, attempt - 1)
+    if exponent >= 30 or RETRY_BASE_SECONDS * (2**min(exponent, 30)) >= RETRY_MAX_SECONDS:
+        return RETRY_MAX_SECONDS
+    return RETRY_BASE_SECONDS * (2**exponent)
 
 
 def select_lane(
@@ -126,10 +136,28 @@ async def to_thread(function, *args):
     return await asyncio.to_thread(function, *args)
 
 
+@asynccontextmanager
+async def operation_window():
+    global active_operations
+    async with reset_condition:
+        await reset_condition.wait_for(lambda: not reset_lock.locked())
+        active_operations += 1
+    try:
+        yield
+    finally:
+        async with reset_condition:
+            active_operations -= 1
+            reset_condition.notify_all()
+
+
 async def post_order(record: dict[str, Any]) -> dict[str, Any]:
     assert http_client is not None
     headers = {}
     if record.get("_priority_bypass"):
+        if not PRIORITY_BYPASS_TOKEN:
+            raise RuntimeError(
+                "PRIORITY_BYPASS_TOKEN must be configured for priority dispatch"
+            )
         headers["X-Internal-Priority-Token"] = PRIORITY_BYPASS_TOKEN
     response = await http_client.post(
         f"{ORDER_URL}/orders",
@@ -268,8 +296,19 @@ async def refresh_service_health() -> None:
         try:
             response = await http_client.get(f"{base_url}/health", timeout=2.0)
             response.raise_for_status()
-            return name, response.json()
-        except httpx.HTTPError as exc:
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("health payload must be a JSON object")
+            circuit_payload = payload.get("circuit")
+            if not isinstance(circuit_payload, dict):
+                raise ValueError("health payload is missing circuit data")
+            for field in ("healthy", "state", "health_score", "allowed_tps"):
+                if field not in payload:
+                    raise ValueError(f"health payload is missing {field}")
+            float(payload["health_score"])
+            int(payload["allowed_tps"])
+            return name, payload
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
             failure = unavailable_service(name)
             failure["error"] = f"{type(exc).__name__}: {exc}"
             return name, failure
@@ -288,32 +327,35 @@ async def service_health_stream() -> None:
 
 async def dispatcher(owner: str) -> None:
     while True:
-        if reset_lock.locked():
-            await asyncio.sleep(0.05)
-            continue
         try:
-            outbox = await to_thread(store.claim_outbox, owner, 50)
-            if not outbox:
-                await asyncio.sleep(0.05)
-                continue
-            for event in outbox:
-                sequence = int(event["sequence_number"])
-                try:
-                    message_id = await to_thread(
-                        queue.publish, event["order_id"], event["traffic_class"]
-                    )
-                    published = await to_thread(
-                        store.mark_published, sequence, owner, message_id
-                    )
-                    if published:
-                        counters["published"] += 1
-                    else:
-                        last_worker_errors["stale_outbox_owner"] += 1
-                except Exception as exc:
-                    last_worker_errors["outbox_publish"] += 1
-                    await to_thread(
-                        store.release_outbox, sequence, owner, 0.25
-                    )
+            async with operation_window():
+                outbox = await to_thread(store.claim_outbox, owner, 50)
+                if not outbox:
+                    await asyncio.sleep(0.05)
+                    continue
+                for event in outbox:
+                    sequence = int(event["sequence_number"])
+                    try:
+                        message_id = await to_thread(
+                            queue.publish, event["order_id"], event["traffic_class"]
+                        )
+                        published = await to_thread(
+                            store.mark_published, sequence, owner, message_id
+                        )
+                        if published:
+                            counters["published"] += 1
+                        else:
+                            last_worker_errors["stale_outbox_owner"] += 1
+                    except (RedisError, OSError):
+                        last_worker_errors["outbox_publish"] += 1
+                        await to_thread(
+                            store.release_outbox, sequence, owner, 0.25
+                        )
+                    except Exception as exc:
+                        last_worker_errors["outbox_publish"] += 1
+                        await to_thread(
+                            store.release_outbox, sequence, owner, 0.25
+                        )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -325,113 +367,137 @@ async def dispatcher(owner: str) -> None:
 async def worker(worker_number: int) -> None:
     owner = f"{instance_id}-worker-{worker_number}"
     while True:
-        if reset_lock.locked():
-            await asyncio.sleep(0.05)
-            continue
-        coordinated = coordinated_snapshot()
-        marker = f"{owner}:{time.time_ns()}"
         admitted_state: str | None = None
-        standard_available, priority_available = await asyncio.gather(
-            to_thread(queue.has_messages, "STANDARD"),
-            to_thread(queue.has_messages, "PRIORITY"),
-        )
-        lane = select_lane(standard_available, priority_available)
-        if lane is None:
-            await asyncio.sleep(0.05)
-            continue
-        priority_bypass_active = int(coordinated["allowed_tps"]) < MAX_TPS
-        if lane == "PRIORITY" and priority_bypass_active:
-            acquired = await to_thread(
-                queue.acquire_rate, PRIORITY_TPS, marker, "PRIORITY"
-            )
-            if not acquired:
-                await asyncio.sleep(0.01)
-                continue
-            admitted_state = circuit.try_admit(priority_lane=True)
-        else:
-            admitted_state = circuit.try_admit()
-            allowed_tps = int(coordinated["allowed_tps"])
-            if admitted_state is None or allowed_tps <= 0:
-                circuit.cancel_admission(admitted_state) if admitted_state else None
-                await asyncio.sleep(0.05)
-                continue
-            acquired = await to_thread(
-                queue.acquire_rate, allowed_tps, marker, "STANDARD"
-            )
-            if not acquired:
-                circuit.cancel_admission(admitted_state)
-                await asyncio.sleep(0.01)
-                continue
-
-        assert admitted_state is not None
         try:
-            message = await to_thread(queue.read, owner, lane)
-        except asyncio.CancelledError:
-            circuit.cancel_admission(admitted_state)
-            raise
-        except Exception:
-            circuit.cancel_admission(admitted_state)
-            last_worker_errors["queue_read"] += 1
-            await asyncio.sleep(0.1)
-            continue
-        if message is None:
-            circuit.cancel_admission(admitted_state)
-            continue
-        counters[f"{lane.lower()}_forwarded"] += 1
-
-        message_id, order_id = message
-        settled = False
-        completed_attempt = False
-        try:
-            claim, record = await to_thread(store.claim_order, order_id, owner)
-            if claim in {"missing", "completed", "owned", "terminal"}:
-                await to_thread(queue.acknowledge, message_id, lane)
-                settled = True
-                circuit.cancel_admission(admitted_state)
-                if claim == "completed":
-                    counters["duplicate_messages"] += 1
-                continue
-            if record is None:
-                await to_thread(queue.acknowledge, message_id, lane)
-                settled = True
-                circuit.cancel_admission(admitted_state)
-                continue
-
-            record["_attempted_state"] = admitted_state
-            record["_priority_bypass"] = admitted_state == "priority"
-            succeeded = False
-            try:
-                result = await post_order(record)
-                completed = await to_thread(store.complete, order_id, owner, result)
-                if not completed:
-                    raise RuntimeError("Order lease changed before durable completion")
-                settled = True
-                succeeded = True
-                counters["forwarded_successes"] += 1
-            except asyncio.CancelledError:
-                completed_attempt = True
-                raise
-            except Exception as exc:
-                counters["forwarded_failures"] += 1
-                settled = await to_thread(
-                    store.retry,
-                    order_id,
-                    owner,
-                    f"{type(exc).__name__}: {exc}",
-                    retry_delay(int(record["attempts"])),
+            async with operation_window():
+                marker = f"{owner}:{time.time_ns()}"
+                standard_available, priority_available = await asyncio.gather(
+                    to_thread(queue.has_messages, "STANDARD"),
+                    to_thread(queue.has_messages, "PRIORITY"),
                 )
-            finally:
-                if settled:
-                    await to_thread(queue.acknowledge, message_id, lane)
-                if completed_attempt:
-                    circuit.cancel_admission(admitted_state)
+                lane = select_lane(standard_available, priority_available)
+                if lane is None:
+                    await asyncio.sleep(0.05)
+                    continue
+
+                coordinated = coordinated_snapshot()
+                priority_bypass_active = (
+                    int(coordinated["allowed_tps"]) < MAX_TPS
+                )
+                if lane == "PRIORITY" and priority_bypass_active:
+                    acquired = await to_thread(
+                        queue.acquire_rate, PRIORITY_TPS, marker, "PRIORITY"
+                    )
+                    if not acquired:
+                        await asyncio.sleep(0.01)
+                        continue
+                    admitted_state = circuit.try_admit(priority_lane=True)
                 else:
-                    circuit.record_result(admitted_state, succeeded)
+                    admitted_state = circuit.try_admit()
+                    allowed_tps = int(coordinated["allowed_tps"])
+                    if admitted_state is None or allowed_tps <= 0:
+                        if admitted_state:
+                            circuit.cancel_admission(admitted_state)
+                        await asyncio.sleep(0.05)
+                        continue
+                    acquired = await to_thread(
+                        queue.acquire_rate, allowed_tps, marker, "STANDARD"
+                    )
+                    if not acquired:
+                        circuit.cancel_admission(admitted_state)
+                        await asyncio.sleep(0.01)
+                        continue
+
+                assert admitted_state is not None
+                try:
+                    message = await to_thread(queue.read, owner, lane)
+                except asyncio.CancelledError:
+                    circuit.cancel_admission(admitted_state)
+                    raise
+                except (RedisError, OSError):
+                    circuit.cancel_admission(admitted_state)
+                    last_worker_errors["queue_read"] += 1
+                    await asyncio.sleep(0.1)
+                    continue
+                if message is None:
+                    circuit.cancel_admission(admitted_state)
+                    continue
+                counters[f"{lane.lower()}_forwarded"] += 1
+
+                message_id, order_id = message
+                settled = False
+                completed_attempt = False
+                try:
+                    claim, record = await to_thread(
+                        store.claim_order, order_id, owner
+                    )
+                    if claim in {"missing", "completed", "terminal"}:
+                        await to_thread(queue.acknowledge, message_id, lane)
+                        settled = True
+                        circuit.cancel_admission(admitted_state)
+                        if claim == "completed":
+                            counters["duplicate_messages"] += 1
+                        continue
+                    if claim in {"owned", "deferred"}:
+                        circuit.cancel_admission(admitted_state)
+                        continue
+                    if record is None:
+                        await to_thread(queue.acknowledge, message_id, lane)
+                        settled = True
+                        circuit.cancel_admission(admitted_state)
+                        continue
+
+                    record["_attempted_state"] = admitted_state
+                    record["_priority_bypass"] = admitted_state == "priority"
+                    succeeded = False
+                    try:
+                        result = await post_order(record)
+                        completed = await to_thread(
+                            store.complete, order_id, owner, result
+                        )
+                        if not completed:
+                            raise RuntimeError(
+                                "Order lease changed before durable completion"
+                            )
+                        settled = True
+                        succeeded = True
+                        counters["forwarded_successes"] += 1
+                    except asyncio.CancelledError:
+                        completed_attempt = True
+                        raise
+                    except Exception as exc:
+                        counters["forwarded_failures"] += 1
+                        settled = await to_thread(
+                            store.retry,
+                            order_id,
+                            owner,
+                            f"{type(exc).__name__}: {exc}",
+                            retry_delay(int(record["attempts"])),
+                        )
+                    finally:
+                        if settled:
+                            await to_thread(queue.acknowledge, message_id, lane)
+                        if completed_attempt:
+                            circuit.cancel_admission(admitted_state)
+                        else:
+                            circuit.record_result(admitted_state, succeeded)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_worker_errors["worker"] += 1
+                    circuit.cancel_admission(admitted_state)
+                    await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except (RedisError, OSError) as exc:
+            if admitted_state:
+                circuit.cancel_admission(admitted_state)
+            last_worker_errors["queue_probe"] += 1
+            await asyncio.sleep(0.1)
+        except Exception as exc:
+            if admitted_state:
+                circuit.cancel_admission(admitted_state)
             last_worker_errors["worker"] += 1
-            circuit.cancel_admission(admitted_state)
             await asyncio.sleep(0.1)
 
 
@@ -527,7 +593,7 @@ async def health():
     }
 
 
-@app.get("/status")
+@app.get("/status", dependencies=[Depends(require_operator)])
 async def status():
     snapshot = coordinated_snapshot()
     queue = await queue_snapshot()
@@ -565,8 +631,11 @@ async def status():
 async def submit(
     request: SubmitRequest,
     x_scheduler_source: str | None = Header(default=None),
+    principal: Principal = Depends(authenticate_principal),
 ):
-    policy = priority_policy.classify(request.customer_id)
+    authorize_customer(principal, request.customer_id)
+    classification_customer_id = principal.customer_id or request.customer_id
+    policy = priority_policy.classify(classification_customer_id)
     if policy.decision == "DENY":
         counters["blocked_customers"] += 1
         raise HTTPException(
@@ -613,14 +682,14 @@ async def submit(
     )
 
 
-@app.get("/orders")
+@app.get("/orders", dependencies=[Depends(require_operator)])
 async def list_orders(limit: int = 500):
     if limit < 1 or limit > 5000:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 5000")
     return await to_thread(store.list_orders, limit)
 
 
-@app.get("/orders/{order_id}")
+@app.get("/orders/{order_id}", dependencies=[Depends(require_operator)])
 async def get_order(order_id: str):
     record = await to_thread(store.get, order_id)
     if record is None:
@@ -628,7 +697,7 @@ async def get_order(order_id: str):
     return record
 
 
-@app.get("/operations/dashboard")
+@app.get("/operations/dashboard", dependencies=[Depends(require_operator)])
 async def operations_dashboard():
     store_snapshot = await to_thread(store.operations_snapshot, 250)
     counts = store_snapshot["counts"]
@@ -712,8 +781,8 @@ async def operations_dashboard():
     }
     sims = [
         {
-            "iccid": f"891480000{index:011d}",
-            "imsi": f"310150{index:010d}",
+            "iccid": order["iccid"],
+            "imsi": "SIMULATED",
             "state": (
                 "ACTIVE"
                 if order["status"] == "COMPLETED"
@@ -724,7 +793,7 @@ async def operations_dashboard():
             "orderId": order["order_id"],
             "updatedAt": order.get("updated_at") or order.get("accepted_at"),
         }
-        for index, order in enumerate(recent[:100], start=1)
+        for order in recent[:100]
     ]
     health_results = {
         name: {
@@ -780,8 +849,15 @@ async def operations_dashboard():
     }
     if http_client is not None:
         try:
+            api_token = os.getenv("RESILIENCE_API_TOKEN")
             response = await http_client.get(
-                f"{PSMS_URL}/operations/dashboard", timeout=2.0
+                f"{PSMS_URL}/operations/dashboard",
+                timeout=2.0,
+                headers=(
+                    {"Authorization": f"Bearer {api_token}"}
+                    if api_token
+                    else {}
+                ),
             )
             response.raise_for_status()
             scheduler = {**response.json(), "available": True}
@@ -833,18 +909,23 @@ async def operations_dashboard():
     }
 
 
-@app.post("/control/advance-health")
+@app.post("/control/advance-health", dependencies=[Depends(require_operator)])
 async def advance_health():
     return circuit.advance()
 
 
-@app.post("/control/reset")
+@app.post("/control/reset", dependencies=[Depends(require_operator)])
 async def reset_simulation():
-    async with reset_lock:
-        await to_thread(store.reset)
-        await to_thread(queue.reset)
-        circuit.reset()
-        counters.clear()
-        last_worker_errors.clear()
-        await asyncio.sleep(0.05)
+    try:
+        async with reset_lock:
+            async with reset_condition:
+                await reset_condition.wait_for(lambda: active_operations == 0)
+            await to_thread(store.reset)
+            await to_thread(queue.reset)
+            circuit.reset()
+            counters.clear()
+            last_worker_errors.clear()
+    finally:
+        async with reset_condition:
+            reset_condition.notify_all()
     return {"reset": True, **circuit.snapshot()}

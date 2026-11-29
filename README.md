@@ -55,7 +55,8 @@ priority lane. The lane bypasses score-driven throttling in the engine and each
 downstream simulator, including OPEN states. It remains bounded by
 half of `MAX_TPS` (15 TPS in the default 30 TPS configuration) and has its own
 `PRIORITY_QUEUE_CAPACITY`; bypass is authenticated between services with
-`PRIORITY_BYPASS_TOKEN`, which must be replaced outside the lab. Once every
+`PRIORITY_BYPASS_TOKEN`, which is required and has no source-code or Compose
+default. Each deployment must supply a high-entropy value. Once every
 service circuit has remained closed and healthy for 120 seconds, priority work
 returns to the normal shared capacity gate instead of continuing to bypass it.
 
@@ -87,27 +88,42 @@ submitting an arbitrary priority flag.
 
 ## Run
 
+Create a host environment and deployment-specific credentials:
+
 ```bash
-cd /home/siddhartharaja007/verizon-iot-lab/services/resilience-engine-lab
+cd services/resilience-engine-lab
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+export RESILIENCE_API_TOKEN="$(openssl rand -hex 32)"
+export PRIORITY_BYPASS_TOKEN="$(openssl rand -hex 32)"
 docker compose up --build -d
-curl -s http://localhost:8094/status
-curl -s http://localhost:8095/operations/dashboard
+curl -s -H "Authorization: Bearer $RESILIENCE_API_TOKEN" http://localhost:8094/status
+curl -s -H "Authorization: Bearer $RESILIENCE_API_TOKEN" http://localhost:8095/operations/dashboard
 ```
 
 PostgreSQL is exposed only on localhost port `5434`; Redis is exposed only on localhost port `6380`.
+The engine protects status, submission, order-read, dashboard, and control
+routes with `RESILIENCE_API_TOKEN`. The token is supplied as a bearer token and
+must not be committed to the repository.
+The PSMS submission, dashboard, and reset routes use the same bearer-token
+boundary so they cannot forward unaudited priority work into the engine.
 
 ## Stress test
 
 ```bash
-python3 load_test.py
+.venv/bin/python load_test.py
 ```
 
-The default runner sends 33 requests/second for 60 seconds against a 30 TPS engine, continuously observes the circuit, and waits for every accepted order to complete. It fails if requests experience transport/protocol errors or if queue reflow times out.
+The default runner sends 33 requests/second for 390 seconds against a 30 TPS
+engine, long enough to observe closed, open, and half-open states in the
+six-minute scenario. It continuously observes the circuit and waits for every
+accepted order to complete. It fails on transport/protocol errors, premature
+drain, missing required circuit states, or queue reflow timeout.
 
-For a shorter run:
+To make the scenario and drain timeout explicit:
 
 ```bash
-python3 load_test.py --target-tps 33 --duration 20 --drain-timeout 30
+.venv/bin/python load_test.py --target-tps 33 --duration 390 --drain-timeout 180
 ```
 
 The result reports:
@@ -148,12 +164,14 @@ curl -s http://localhost:8093/stuck
 - `200` when the same idempotent order has already completed;
 - `429` when the durable queue capacity is full.
 
-`POST /control/reset` is a destructive lab-only reset and clears both PostgreSQL order state and Redis queue state.
+`POST /control/reset` requires the operator bearer token. It is a destructive
+lab-only reset and clears both PostgreSQL order state and Redis queue state
+after all in-flight dispatcher and worker operations have drained.
 
 ## Verification
 
 ```bash
 .venv/bin/python -m pytest -q tests
 docker compose config --quiet
-python3 load_test.py
+.venv/bin/python load_test.py
 ```

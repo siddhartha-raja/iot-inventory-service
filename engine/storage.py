@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,9 +36,12 @@ class PostgresOrderStore:
             queue_capacity < 1
             or lease_seconds <= 0
             or priority_queue_capacity < 1
-            or priority_queue_capacity > queue_capacity
+            or priority_queue_capacity >= queue_capacity
         ):
-            raise ValueError("Queue capacity and lease duration must be positive")
+            raise ValueError(
+                "Queue capacity and lease duration must be positive, and "
+                "PRIORITY_QUEUE_CAPACITY must be smaller than QUEUE_CAPACITY"
+            )
         self.queue_capacity = queue_capacity
         self.priority_queue_capacity = priority_queue_capacity
         self.lease_seconds = lease_seconds
@@ -319,28 +323,44 @@ class PostgresOrderStore:
                     row = cursor.fetchone()
                     if row is None:
                         return "missing", None
+                    cursor.execute("SELECT clock_timestamp() AS now")
+                    now = cursor.fetchone()["now"]
                     if row["status"] == "COMPLETED":
                         return "completed", serialize_record(row)
                     if row["status"] == "PROCESSING" and row["lease_expires_at"]:
-                        cursor.execute("SELECT CURRENT_TIMESTAMP AS now")
-                        if row["lease_expires_at"] > cursor.fetchone()["now"]:
+                        if row["lease_expires_at"] > now:
                             return "owned", serialize_record(row)
                     if row["status"] not in {"THROTTLED", "RETRY_WAIT", "PROCESSING"}:
                         return "terminal", serialize_record(row)
+                    if row["status"] == "RETRY_WAIT":
+                        cursor.execute(
+                            """
+                            SELECT next_attempt_at
+                            FROM resilience_outbox
+                            WHERE order_id = %s
+                            """,
+                            (order_id,),
+                        )
+                        outbox = cursor.fetchone()
+                        if (
+                            outbox is None
+                            or outbox["next_attempt_at"] > now
+                        ):
+                            return "deferred", serialize_record(row)
                     cursor.execute(
                         """
                         UPDATE resilience_orders
                         SET status = 'PROCESSING',
                             attempts = attempts + 1,
                             lease_owner = %s,
-                            lease_expires_at = CURRENT_TIMESTAMP
+                            lease_expires_at = %s
                                 + (%s * INTERVAL '1 second'),
                             failure_reason = NULL,
-                            updated_at = CURRENT_TIMESTAMP
+                            updated_at = %s
                         WHERE order_id = %s
                         RETURNING *
                         """,
-                        (owner, self.lease_seconds, order_id),
+                        (owner, now, self.lease_seconds, now, order_id),
                     )
                     return "claimed", serialize_record(cursor.fetchone())
 
@@ -459,11 +479,16 @@ class RedisWorkQueue:
         self, redis_url: str, stream: str, group: str, reclaim_idle_ms: int
     ) -> None:
         self.client = Redis.from_url(
-            redis_url, decode_responses=True, socket_connect_timeout=2
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=5,
         )
         self.stream = stream
         self.group = group
         self.reclaim_idle_ms = reclaim_idle_ms
+        self.reclaim_cursors: dict[tuple[str, str], str] = {}
+        self.reclaim_cursor_lock = threading.Lock()
 
     def open(self) -> None:
         self.client.ping()
@@ -487,14 +512,23 @@ class RedisWorkQueue:
         self, owner: str, lane: str = "STANDARD"
     ) -> tuple[str, str] | None:
         stream = self.lane_stream(lane)
+        cursor_key = (owner, lane)
+        with self.reclaim_cursor_lock:
+            start_id = self.reclaim_cursors.get(cursor_key, "0-0")
         result = self.client.xautoclaim(
             stream,
             self.group,
             owner,
             min_idle_time=self.reclaim_idle_ms,
-            start_id="0-0",
+            start_id=start_id,
             count=1,
         )
+        next_id = str(result[0])
+        with self.reclaim_cursor_lock:
+            if next_id == "0-0":
+                self.reclaim_cursors.pop(cursor_key, None)
+            else:
+                self.reclaim_cursors[cursor_key] = next_id
         if result[1]:
             message_id, fields = result[1][0]
             return str(message_id), str(fields["order_id"])
@@ -508,8 +542,10 @@ class RedisWorkQueue:
 
     def acknowledge(self, message_id: str, lane: str = "STANDARD") -> None:
         stream = self.lane_stream(lane)
-        self.client.xack(stream, self.group, message_id)
-        self.client.xdel(stream, message_id)
+        with self.client.pipeline(transaction=True) as transaction:
+            transaction.xack(stream, self.group, message_id)
+            transaction.xdel(stream, message_id)
+            transaction.execute()
 
     def acquire_rate(self, tps: int, marker: str, lane: str = "STANDARD") -> bool:
         if tps <= 0:
@@ -554,3 +590,5 @@ class RedisWorkQueue:
         )
         for stream in (self.stream, priority_stream):
             self.client.xgroup_create(stream, self.group, id="0", mkstream=True)
+        with self.reclaim_cursor_lock:
+            self.reclaim_cursors.clear()

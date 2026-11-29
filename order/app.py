@@ -6,7 +6,6 @@ import time
 from threading import Lock
 
 import httpx
-import pybreaker
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
@@ -15,6 +14,8 @@ from common.resilience import (
     RollingMetrics,
     ServiceHealthCircuit,
     StateListener,
+    ConcurrentCircuitBreaker,
+    ConcurrentCircuitBreakerOpen,
 )
 from common.priority import valid_priority_token
 
@@ -32,17 +33,17 @@ downstream_client = httpx.Client(
     limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
 )
 
-inventory_breaker = pybreaker.CircuitBreaker(
+inventory_breaker = ConcurrentCircuitBreaker(
     name="order-to-inventory",
     fail_max=int(os.getenv("CIRCUIT_FAIL_MAX", "3")),
     reset_timeout=float(os.getenv("CIRCUIT_RESET_SECONDS", "8")),
-    listeners=[listener],
+    listener=listener,
 )
-activation_breaker = pybreaker.CircuitBreaker(
+activation_breaker = ConcurrentCircuitBreaker(
     name="order-to-activation",
     fail_max=int(os.getenv("CIRCUIT_FAIL_MAX", "3")),
     reset_timeout=float(os.getenv("CIRCUIT_RESET_SECONDS", "8")),
-    listeners=[listener],
+    listener=listener,
 )
 
 orders: dict[str, dict] = {}
@@ -152,6 +153,11 @@ async def create_order(
     request: CreateOrder,
     x_internal_priority_token: str | None = Header(default=None),
 ):
+    with orders_lock:
+        existing = orders.get(request.order_id)
+        if existing and existing.get("status") == "COMPLETED":
+            return dict(existing)
+
     started = time.monotonic()
     priority_lane = valid_priority_token(x_internal_priority_token)
     admission = service_health.try_admit(priority_lane)
@@ -165,16 +171,14 @@ async def create_order(
             if priority_lane
             else None
         )
-        reserved = await asyncio.to_thread(
-            inventory_breaker.call,
+        reserved = await inventory_breaker.call(
             post_checked,
             f"{INVENTORY_URL}/reserve",
             {"order_id": request.order_id, "iccid": request.iccid},
             3.0,
             priority_headers,
         )
-        activated = await asyncio.to_thread(
-            activation_breaker.call,
+        activated = await activation_breaker.call(
             post_checked,
             f"{ACTIVATION_URL}/activate",
             {"order_id": request.order_id, "iccid": request.iccid},
@@ -193,8 +197,9 @@ async def create_order(
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(True, elapsed_ms)
         service_health.record_result(admission, True)
-        return orders[request.order_id]
-    except pybreaker.CircuitBreakerError as exc:
+        with orders_lock:
+            return dict(orders[request.order_id])
+    except ConcurrentCircuitBreakerOpen as exc:
         elapsed_ms = (time.monotonic() - started) * 1000
         metrics.record(False, elapsed_ms)
         service_health.record_result(admission, False)
@@ -216,7 +221,10 @@ async def reserve_confirmed(order_id: str, update: StatusUpdate):
             order_id,
             {"order_id": order_id, "status": "RECEIVED"},
         )
-        order["status"] = "RESERVED" if update.status == "RESERVED" else update.status
+        if order.get("status") != "COMPLETED":
+            order["status"] = (
+                "RESERVED" if update.status == "RESERVED" else update.status
+            )
     return {"order_id": order_id, "status": order["status"]}
 
 

@@ -106,5 +106,5 @@ class PriorityPolicy:
 
 
 def valid_priority_token(value: str | None) -> bool:
-    expected = os.getenv("PRIORITY_BYPASS_TOKEN", "resilience-lab-internal")
-    return bool(value and hmac.compare_digest(value, expected))
+    expected = os.getenv("PRIORITY_BYPASS_TOKEN")
+    return bool(expected and value and hmac.compare_digest(value, expected))

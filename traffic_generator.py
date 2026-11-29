@@ -157,7 +157,13 @@ async def run() -> None:
     queue_resume_depth = int(os.getenv("QUEUE_RESUME_DEPTH", "250"))
     submission_paused = False
 
-    async with httpx.AsyncClient(limits=limits) as client:
+    api_token = os.getenv("RESILIENCE_API_TOKEN")
+    headers = (
+        {"Authorization": f"Bearer {api_token}"}
+        if api_token
+        else {}
+    )
+    async with httpx.AsyncClient(limits=limits, headers=headers) as client:
         while True:
             now = time.monotonic()
             if submission_paused:

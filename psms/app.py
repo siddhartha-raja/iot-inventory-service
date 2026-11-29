@@ -8,10 +8,16 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from common.auth import (
+    Principal,
+    authenticate_principal,
+    authorize_customer,
+    require_operator,
+)
 from common.priority import PriorityPolicy
 from psms.storage import PrioritySchedulerStore, QueueFullError
 
@@ -26,6 +32,7 @@ BPM_TRIGGER_URL = os.getenv(
 QUEUE_CAPACITY = int(os.getenv("PSMS_QUEUE_CAPACITY", "10000"))
 LEASE_SECONDS = float(os.getenv("PSMS_LEASE_SECONDS", "30"))
 WORKERS = int(os.getenv("PSMS_WORKERS", "2"))
+ENGINE_API_TOKEN = os.getenv("RESILIENCE_API_TOKEN")
 RETRY_BASE_SECONDS = float(os.getenv("PSMS_RETRY_BASE_SECONDS", "1"))
 RETRY_MAX_SECONDS = float(os.getenv("PSMS_RETRY_MAX_SECONDS", "30"))
 POLL_SECONDS = float(os.getenv("PSMS_POLL_SECONDS", "0.1"))
@@ -55,9 +62,10 @@ async def to_thread(function, *args):
 
 
 def retry_delay(attempt: int) -> float:
-    return min(
-        RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1))
-    )
+    exponent = max(0, attempt - 1)
+    if exponent >= 30 or RETRY_BASE_SECONDS * (2**min(exponent, 30)) >= RETRY_MAX_SECONDS:
+        return RETRY_MAX_SECONDS
+    return RETRY_BASE_SECONDS * (2**exponent)
 
 
 async def dispatch(owner: str) -> None:
@@ -84,7 +92,14 @@ async def dispatch(owner: str) -> None:
                     "iccid": record["iccid"],
                     "workflow": record["workflow"],
                 },
-                headers={"X-Scheduler-Source": "PSMS"},
+                headers={
+                    "X-Scheduler-Source": "PSMS",
+                    **(
+                        {"Authorization": f"Bearer {ENGINE_API_TOKEN}"}
+                        if ENGINE_API_TOKEN
+                        else {}
+                    ),
+                },
             )
             if response.status_code in {200, 202}:
                 completed = await to_thread(
@@ -177,8 +192,14 @@ async def health():
 
 
 @app.post("/work/notify")
-async def notify(notification: WorkNotification):
-    classified = policy.classify(notification.customer_id)
+async def notify(
+    notification: WorkNotification,
+    principal: Principal = Depends(authenticate_principal),
+):
+    authorize_customer(principal, notification.customer_id)
+    classified = policy.classify(
+        principal.customer_id or notification.customer_id
+    )
     try:
         record, duplicate = await to_thread(
             store.notify,
@@ -221,7 +242,7 @@ async def notify(notification: WorkNotification):
     )
 
 
-@app.get("/operations/dashboard")
+@app.get("/operations/dashboard", dependencies=[Depends(require_operator)])
 async def operations_dashboard():
     snapshot = await to_thread(store.snapshot, 100)
     return {
@@ -241,7 +262,7 @@ async def operations_dashboard():
     }
 
 
-@app.post("/control/reset")
+@app.post("/control/reset", dependencies=[Depends(require_operator)])
 async def reset():
     await to_thread(store.reset)
     counters.clear()

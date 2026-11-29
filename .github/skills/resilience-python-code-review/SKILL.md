@@ -13,8 +13,8 @@ Run Git commands from the repository root. Build the scope in this order:
 
 1. Run `git status --short`, `git rev-list --count HEAD`, and `git diff --stat HEAD`.
 2. If `HEAD` exists, the repository has exactly one commit, and the worktree has no tracked or untracked source changes, this is the initial invocation. Review the full tracked Python, SQL, test, and runtime-configuration surface; do not limit the review to the most recently touched file.
-3. Otherwise, if staged or unstaged tracked changes exist, review `git diff HEAD` together with `git diff --cached`. Include untracked Python/SQL/config files returned by `git status --short`.
-4. If the worktree is clean and there is more than one commit, review the latest commit with `git diff HEAD^ HEAD`; for a merge commit, use `git diff HEAD^1 HEAD`.
+3. Otherwise, if staged or unstaged tracked changes or untracked source/config files exist, review `git diff HEAD` together with `git diff --cached`. Include untracked Python, SQL, test, and runtime-configuration files returned by `git status --short`.
+4. If PR scope is available, review the full PR diff from the supplied merge base to `HEAD`. On a clean non-PR worktree, review the latest commit with `git diff HEAD^ HEAD`; for a merge commit, use `git diff HEAD^1 HEAD`.
 5. If there is no `HEAD`, treat all non-generated source files as the review scope and say so in the final result.
 6. Expand beyond changed lines only when needed to verify callers, transactions, lock ownership, queue semantics, state transitions, schemas, indexes, or tests. Do not report unrelated pre-existing issues.
 

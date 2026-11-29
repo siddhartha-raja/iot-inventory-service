@@ -40,7 +40,7 @@ services:
       ACTIVATION_URL: http://activation-service:8093
       HEALTH_SCORE_INTERVAL_SECONDS: "20"
       HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
-      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:?Set PRIORITY_BYPASS_TOKEN in the environment}
       CIRCUIT_FAIL_MAX: "3"
       CIRCUIT_RESET_SECONDS: "8"
     ports:
@@ -54,7 +54,7 @@ services:
       ORDER_URL: http://order-service:8091
       HEALTH_SCORE_INTERVAL_SECONDS: "20"
       HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
-      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:?Set PRIORITY_BYPASS_TOKEN in the environment}
       CIRCUIT_FAIL_MAX: "3"
       CIRCUIT_RESET_SECONDS: "8"
     ports:
@@ -69,7 +69,7 @@ services:
       ORDER_URL: http://order-service:8091
       HEALTH_SCORE_INTERVAL_SECONDS: "20"
       HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
-      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:?Set PRIORITY_BYPASS_TOKEN in the environment}
       CIRCUIT_FAIL_MAX: "3"
       CIRCUIT_RESET_SECONDS: "8"
     ports:
@@ -107,7 +107,8 @@ services:
       # 10 healthy, 5 degraded, and 3 critical samples; a full loop is six minutes.
       HEALTH_SCORE_INTERVAL_SECONDS: "20"
       HEALTH_SCORE_SEQUENCE: "0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.95,0.82,0.78,0.74,0.68,0.62,0.55,0.50,0.45"
-      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:-resilience-lab-internal}
+      PRIORITY_BYPASS_TOKEN: ${PRIORITY_BYPASS_TOKEN:?Set PRIORITY_BYPASS_TOKEN in the environment}
+      RESILIENCE_API_TOKEN: ${RESILIENCE_API_TOKEN:?Set RESILIENCE_API_TOKEN in the environment}
     ports:
       - "127.0.0.1:8094:8094"
     healthcheck:
@@ -132,6 +133,7 @@ services:
     environment:
       DATABASE_URL: postgresql://resilience:resilience_pw@resilience-postgres:5432/resilience
       BPM_TRIGGER_URL: http://resilience-engine:8094/submit
+      RESILIENCE_API_TOKEN: ${RESILIENCE_API_TOKEN:?Set RESILIENCE_API_TOKEN in the environment}
       PSMS_QUEUE_CAPACITY: "10000"
       PSMS_WORKERS: "2"
       PRIORITY_CUSTOMER_ALLOWLIST: "alarm-tech,nokia,ericsson,att,ntt,tektom"
@@ -160,6 +162,7 @@ services:
     environment:
       ENGINE_URL: http://resilience-engine:8094
       PSMS_URL: http://priority-order-scheduler:8095
+      RESILIENCE_API_TOKEN: ${RESILIENCE_API_TOKEN:?Set RESILIENCE_API_TOKEN in the environment}
       TARGET_TPS: "33"
       REPORT_INTERVAL_SECONDS: "5"
       QUEUE_PAUSE_DEPTH: "1000"

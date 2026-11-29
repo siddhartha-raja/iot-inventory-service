@@ -474,3 +474,109 @@ class StateListener(pybreaker.CircuitBreakerListener):
 
     def state_change(self, cb, old_state, new_state) -> None:
         self.changes.append(f"{old_state.name}->{new_state.name}")
+
+
+class ConcurrentCircuitBreakerOpen(RuntimeError):
+    pass
+
+
+class ConcurrentCircuitBreaker:
+    def __init__(
+        self,
+        name: str,
+        fail_max: int,
+        reset_timeout: float,
+        listener: StateListener | None = None,
+    ) -> None:
+        if fail_max < 1 or reset_timeout < 0:
+            raise ValueError("Circuit breaker limits must be positive")
+        self.name = name
+        self.fail_max = fail_max
+        self.reset_timeout = reset_timeout
+        self.listener = listener
+        self._state = "closed"
+        self._failures = 0
+        self._opened_at = 0.0
+        self._half_open_probe = False
+        self._lock = threading.Lock()
+
+    @property
+    def current_state(self) -> str:
+        with self._lock:
+            return self._state
+
+    async def call(self, function, *args) -> object:
+        probe = self._begin_call()
+        try:
+            result = await asyncio.to_thread(function, *args)
+        except asyncio.CancelledError:
+            self._cancel_call(probe)
+            raise
+        except Exception:
+            self._record_result(probe, False)
+            raise
+        self._record_result(probe, True)
+        return result
+
+    def _begin_call(self) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            if self._state == "open":
+                if now - self._opened_at < self.reset_timeout:
+                    raise ConcurrentCircuitBreakerOpen(
+                        f"{self.name} circuit breaker is open"
+                    )
+                self._transition_locked("half-open")
+            if self._state == "half-open":
+                if self._half_open_probe:
+                    raise ConcurrentCircuitBreakerOpen(
+                        f"{self.name} half-open probe is already in flight"
+                    )
+                self._half_open_probe = True
+                return True
+            return False
+
+    def _record_result(self, probe: bool, succeeded: bool) -> None:
+        with self._lock:
+            if probe:
+                self._half_open_probe = False
+                if succeeded:
+                    self._failures = 0
+                    self._transition_locked("closed")
+                else:
+                    self._opened_at = time.monotonic()
+                    self._transition_locked("open")
+                return
+            if succeeded:
+                self._failures = 0
+                return
+            self._failures += 1
+            if self._failures >= self.fail_max:
+                self._opened_at = time.monotonic()
+                self._transition_locked("open")
+
+    def _cancel_call(self, probe: bool) -> None:
+        if not probe:
+            return
+        with self._lock:
+            self._half_open_probe = False
+
+    def open(self) -> None:
+        with self._lock:
+            self._opened_at = time.monotonic()
+            self._half_open_probe = False
+            self._transition_locked("open")
+
+    def close(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._half_open_probe = False
+            self._transition_locked("closed")
+
+    def _transition_locked(self, state: str) -> None:
+        if state == self._state:
+            return
+        previous = self._state
+        self._state = state
+        if self.listener is not None:
+            self.listener.changes.append(f"{previous}->{state}")

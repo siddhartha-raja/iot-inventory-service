@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 
 import pybreaker
+import pytest
 
-from common.resilience import ScoreDrivenCircuit
-from common.priority import PriorityPolicy
-from engine.storage import PostgresOrderStore
+from common.resilience import ConcurrentCircuitBreaker, ScoreDrivenCircuit
+from common.priority import PriorityPolicy, valid_priority_token
+from engine.storage import PostgresOrderStore, RedisWorkQueue
 
 
 def circuit() -> ScoreDrivenCircuit:
@@ -359,3 +363,241 @@ def test_rejected_duplicate_is_requeued_with_an_outbox_event():
         "FOR UPDATE" in query and "resilience_orders" in query
         for query in state["queries"]
     )
+def test_priority_token_requires_configured_secret(monkeypatch):
+    monkeypatch.delenv("PRIORITY_BYPASS_TOKEN", raising=False)
+
+    assert not valid_priority_token("resilience-lab-internal")
+
+
+def test_queue_capacity_requires_reserved_standard_lane():
+    with pytest.raises(ValueError, match="smaller than QUEUE_CAPACITY"):
+        PostgresOrderStore(
+            "postgresql://unused",
+            queue_capacity=10,
+            lease_seconds=30,
+            priority_queue_capacity=10,
+        )
+
+
+def test_retry_delay_saturates_without_large_exponentiation(monkeypatch):
+    import engine.app as engine
+    import psms.app as psms
+
+    monkeypatch.setattr(engine, "RETRY_MAX_SECONDS", 30.0)
+    monkeypatch.setattr(engine, "RETRY_BASE_SECONDS", 1.0)
+    monkeypatch.setattr(psms, "RETRY_MAX_SECONDS", 30.0)
+    monkeypatch.setattr(psms, "RETRY_BASE_SECONDS", 1.0)
+
+    assert engine.retry_delay(1) == 1.0
+    assert engine.retry_delay(100000) == 30.0
+    assert psms.retry_delay(1) == 1.0
+    assert psms.retry_delay(100000) == 30.0
+
+
+def test_concurrent_breaker_does_not_serialize_closed_calls():
+    breaker = ConcurrentCircuitBreaker(
+        name="parallel",
+        fail_max=3,
+        reset_timeout=1.0,
+    )
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def downstream():
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return "ok"
+
+    async def invoke():
+        return await asyncio.gather(
+            breaker.call(downstream),
+            breaker.call(downstream),
+            breaker.call(downstream),
+        )
+
+    assert asyncio.run(invoke()) == ["ok", "ok", "ok"]
+    assert peak > 1
+
+
+def test_redis_reclaim_scan_retains_cursor_per_reader_and_lane():
+    queue = RedisWorkQueue("redis://unused", "orders", "workers", 1000)
+
+    class FakeRedis:
+        def __init__(self):
+            self.starts = []
+
+        def xautoclaim(self, _stream, _group, _owner, **kwargs):
+            self.starts.append(kwargs["start_id"])
+            return ("12-0", [], [])
+
+        def xreadgroup(self, *_args, **_kwargs):
+            return []
+
+    fake = FakeRedis()
+    queue.client = fake
+
+    assert queue.read("worker-a", "STANDARD") is None
+    assert queue.read("worker-a", "STANDARD") is None
+    assert queue.read("worker-b", "PRIORITY") is None
+    assert fake.starts == ["0-0", "12-0", "0-0"]
+
+
+def test_redis_acknowledgement_and_deletion_are_atomic():
+    queue = RedisWorkQueue("redis://unused", "orders", "workers", 1000)
+
+    class FakePipeline:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def xack(self, stream, group, message_id):
+            self.calls.append(("xack", stream, group, message_id))
+            return self
+
+        def xdel(self, stream, message_id):
+            self.calls.append(("xdel", stream, message_id))
+            return self
+
+        def execute(self):
+            self.calls.append(("execute",))
+            return [1, 1]
+
+    class FakeRedis:
+        def __init__(self):
+            self.transaction = None
+
+        def pipeline(self, transaction):
+            self.transaction = transaction
+            self.pipe = FakePipeline()
+            return self.pipe
+
+    fake = FakeRedis()
+    queue.client = fake
+
+    queue.acknowledge("5-0", "PRIORITY")
+
+    assert fake.transaction is True
+    assert fake.pipe.calls == [
+        ("xack", "orders:priority", "workers", "5-0"),
+        ("xdel", "orders:priority", "5-0"),
+        ("execute",),
+    ]
+
+
+@pytest.mark.parametrize("seconds_until_due, expected_claim", [(30, "deferred"), (-1, "claimed")])
+def test_claim_order_enforces_durable_retry_due_time(seconds_until_due, expected_claim):
+    now = datetime.now(timezone.utc)
+    row = {
+        "sequence_number": 1,
+        "order_id": "retry-due-1",
+        "status": "RETRY_WAIT",
+        "lease_expires_at": None,
+        "accepted_at": now,
+        "updated_at": now,
+        "completed_at": None,
+    }
+
+    class ClaimCursor:
+        def __init__(self):
+            self.result = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, query, _params=()):
+            statement = " ".join(query.split())
+            if statement.startswith("SELECT * FROM resilience_orders"):
+                self.result = [dict(row)]
+            elif statement.startswith("SELECT clock_timestamp()"):
+                self.result = [{"now": now}]
+            elif statement.startswith("SELECT next_attempt_at"):
+                self.result = [
+                    {"next_attempt_at": now + timedelta(seconds=seconds_until_due)}
+                ]
+            elif statement.startswith("UPDATE resilience_orders"):
+                claimed = dict(row)
+                claimed["status"] = "PROCESSING"
+                claimed["attempts"] = 1
+                self.result = [claimed]
+            else:
+                raise AssertionError(f"Unexpected query: {statement}")
+            return self
+
+        def fetchone(self):
+            return self.result[0] if self.result else None
+
+    class ClaimConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def transaction(self):
+            return self
+
+        def cursor(self, **_kwargs):
+            return ClaimCursor()
+
+    class ClaimPool:
+        def connection(self):
+            return ClaimConnection()
+
+    store = PostgresOrderStore(
+        "postgresql://unused",
+        queue_capacity=10,
+        lease_seconds=30,
+        priority_queue_capacity=2,
+    )
+    store.pool = ClaimPool()
+
+    claim, _record = store.claim_order("retry-due-1", "worker-1")
+
+    assert claim == expected_claim
+
+
+def test_dashboard_sim_uses_stored_iccid(monkeypatch):
+    import engine.app as engine
+
+    monkeypatch.setattr(
+        engine.store,
+        "operations_snapshot",
+        lambda _limit: {
+            "counts": {"COMPLETED": 1},
+            "recent": [
+                {
+                    "order_id": "sim-1",
+                    "customer_id": "C-1001",
+                    "iccid": "stored-iccid-1",
+                    "status": "COMPLETED",
+                    "traffic_class": "STANDARD",
+                    "attempts": 0,
+                }
+            ],
+        },
+    )
+
+    async def queue_snapshot():
+        return {"pending": 0, "processing": 0, "completed": 1}
+
+    monkeypatch.setattr(engine, "queue_snapshot", queue_snapshot)
+    monkeypatch.setattr(engine, "http_client", None)
+
+    dashboard = asyncio.run(engine.operations_dashboard())
+
+    assert dashboard["sims"][0]["iccid"] == "stored-iccid-1"
+    assert dashboard["sims"][0]["imsi"] == "SIMULATED"
